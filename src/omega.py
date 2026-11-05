@@ -408,6 +408,41 @@ class ExplorerAgent(nn.Module):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# 7.5 STRUCTURE REGISTRY (Semantic Deduplication & Caching)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class StructureRegistry:
+    def __init__(self, max_cache_size: int = 50000):
+        self.oracle_cache = {}
+        self.graveyard = set()
+        self.max_cache_size = max_cache_size
+        self.hits = 0
+        self.misses = 0
+
+    def get_hash(self, seq: List[int]) -> int:
+        return hash(tuple(seq))
+
+    def check_cache(self, seq: List[int]) -> Optional[Dict]:
+        h = self.get_hash(seq)
+        if h in self.oracle_cache:
+            self.hits += 1
+            return self.oracle_cache[h]
+        self.misses += 1
+        return None
+
+    def add_to_cache(self, seq: List[int], result: Dict) -> None:
+        if len(self.oracle_cache) >= self.max_cache_size:
+            return
+        self.oracle_cache[self.get_hash(seq)] = result
+
+    def is_graveyard(self, seq: List[int]) -> bool:
+        return self.get_hash(seq) in self.graveyard
+
+    def add_to_graveyard(self, seq: List[int]) -> None:
+        self.graveyard.add(self.get_hash(seq))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # 8. THE SOVEREIGN ENGINE
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -434,7 +469,7 @@ class OmegaIndustrial:
         n_vars = inputs.shape[1] if inputs.ndim > 1 else 1
         self.perturbation_engine = CausalPerturbationModule(num_nodes=n_vars).to(device)
 
-        self.graveyard: Set[tuple] = set()
+        self.registry = StructureRegistry()
         self.pareto    = ParetoFront()
         self.discovered_layers: List[Dict] = []
 
@@ -633,6 +668,8 @@ class OmegaIndustrial:
             cln = [x for x in r if x != Op.PAD and 1 <= x < self.cfg.action_dim]
             if not cln:
                 continue
+            if self.registry.is_graveyard(cln):
+                continue
             key = tuple(cln)
             if key not in seen_seqs:
                 seen_seqs.add(key)
@@ -674,10 +711,19 @@ class OmegaIndustrial:
             node.backpropagate(0.0)
             return None
 
-        c, r2, pred = self.alchemist.optimize(
-            clean, self.inputs, current_target, self.ones,
-            warm_start=node.constants
-        )
+        cached = self.registry.check_cache(clean)
+        if cached:
+            c = cached['constants'].clone()
+            r2 = cached['r2']
+            pred = cached['pred'].clone()
+        else:
+            c, r2, pred = self.alchemist.optimize(
+                clean, self.inputs, current_target, self.ones,
+                warm_start=node.constants
+            )
+            if r2 > 0.0:
+                self.registry.add_to_cache(clean, {'constants': c.clone(), 'r2': r2, 'pred': pred.clone()})
+
         node.constants = c.clone()
 
         if node.parent and len(node.parent.children) >= 2:
@@ -695,6 +741,7 @@ class OmegaIndustrial:
                 sibling.is_informant = True
 
         if not self.check_orthogonality(pred, elite_preds):
+            self.registry.add_to_graveyard(clean)
             node.backpropagate(0.0)
             return None
 
@@ -981,7 +1028,7 @@ if __name__ == "__main__":
         logger.info(f"  TARGET LAW       : -0.2*w1 - 1.0*th1 - 0.5*th1**3 + 2.5*cos(th2)")
         logger.info(f"  DISCOVERED LAW   : {full_discovered_eq}")
         logger.info(f"  Pareto archive   : {len(engine.pareto.front)} laws")
-        logger.info(f"  Graveyard        : {len(engine.graveyard)} spurious banished")
+        logger.info(f"  Graveyard        : {len(engine.registry.graveyard)} spurious banished")
 
         # ── MATPLOTLIB: EXPECTED VS PREDICTED GRAPH ──
         logger.info("  Generating Expected vs. Predicted Visualization...")

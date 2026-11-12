@@ -17,6 +17,8 @@ Integrated Fixes in this Build:
 import os
 import sys
 import math
+import json
+import random
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -25,8 +27,10 @@ import sympy as sp
 import logging
 import matplotlib.pyplot as plt
 from enum import IntEnum
-from dataclasses import dataclass
-from typing import List, Tuple, Dict, Optional, Set
+from collections import OrderedDict
+from dataclasses import dataclass, asdict
+from pathlib import Path
+from typing import Any, List, Tuple, Dict, Optional, Set
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 torch.set_default_dtype(torch.float64)
@@ -40,10 +44,45 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+__all__ = [
+    "Op", "OmegaConfig", "StructureRegistry", "IronDome",
+    "TheAlchemist", "ExplorerAgent", "OmegaIndustrial",
+    "translate_to_sympy", "seed_everything", "run_duffing",
+]
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. OPERATORS & CONFIG
 # ─────────────────────────────────────────────────────────────────────────────
+
+def seed_everything(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _to_jsonable(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu().tolist()
+    if isinstance(value, dict):
+        return {str(k): _to_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_jsonable(v) for v in value]
+    if isinstance(value, (int, float, str, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _to_tensor(value, device):
+    return torch.tensor(value, dtype=torch.float64, device=device)
+
+
+def _tupleify(value):
+    if isinstance(value, list):
+        return tuple(_tupleify(v) for v in value)
+    return value
+
 
 class Op(IntEnum):
     PAD    = 0
@@ -82,6 +121,33 @@ class OmegaConfig:
     # Causal Perturbation
     causality_threshold: float = 0.5
     fitness_threshold:   float = 0.05
+
+    # Two-stage evaluation (W2)
+    two_stage: bool = True
+    coarse_top_k: int = 20
+    precise_top_k: int = 4
+    coarse_threshold: float = 0.0
+
+    # Novelty archive / Path A protection (W3)
+    novelty_enabled: bool = False
+    novelty_bins: int = 100
+    protection_generations: int = 10
+
+    # Structural crossover + tournament (W4)
+    crossover_enabled: bool = False
+    crossover_rate: float = 0.1
+    tournament_size: int = 5
+
+    # Curriculum (W5)
+    curriculum_enabled: bool = False
+
+    # Persistence (W6)
+    checkpoint_enabled: bool = False
+    checkpoint_every: int = 10
+    checkpoint_path: str = "grimoire.json"
+
+    # Reproducibility
+    seed: int = 42
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -272,6 +338,7 @@ class TheAlchemist:
     def __init__(self, cfg: OmegaConfig, device: torch.device):
         self.cfg    = cfg
         self.device = device
+        self.lbfgs_calls = 0
 
     def _r2(self, pred: torch.Tensor, target: torch.Tensor) -> float:
         var = torch.var(target).item() + 1e-9
@@ -312,6 +379,7 @@ class TheAlchemist:
 
             opt = optim.LBFGS([c], lr=1.0, max_iter=self.cfg.alchemist_steps,
                               line_search_fn="strong_wolfe")
+            self.lbfgs_calls += 1
 
             def closure():
                 opt.zero_grad()
@@ -412,10 +480,14 @@ class ExplorerAgent(nn.Module):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class StructureRegistry:
-    def __init__(self, max_cache_size: int = 50000):
-        self.oracle_cache = {}
-        self.graveyard = set()
+    def __init__(self, max_cache_size: int = 50000,
+                 eviction_policy: str = "lru"):
+        if eviction_policy != "lru":
+            raise ValueError("only eviction_policy='lru' is supported")
+        self.oracle_cache: "OrderedDict[int, Dict]" = OrderedDict()
+        self.graveyard: Dict[int, List[int]] = {}
         self.max_cache_size = max_cache_size
+        self.eviction_policy = eviction_policy
         self.hits = 0
         self.misses = 0
 
@@ -426,20 +498,209 @@ class StructureRegistry:
         h = self.get_hash(seq)
         if h in self.oracle_cache:
             self.hits += 1
+            self.oracle_cache.move_to_end(h)
             return self.oracle_cache[h]
         self.misses += 1
         return None
 
     def add_to_cache(self, seq: List[int], result: Dict) -> None:
-        if len(self.oracle_cache) >= self.max_cache_size:
+        h = self.get_hash(seq)
+        if h in self.oracle_cache:
+            self.oracle_cache[h] = result
+            self.oracle_cache.move_to_end(h)
             return
-        self.oracle_cache[self.get_hash(seq)] = result
+        if len(self.oracle_cache) >= self.max_cache_size:
+            self.oracle_cache.popitem(last=False)
+        self.oracle_cache[h] = result
 
     def is_graveyard(self, seq: List[int]) -> bool:
         return self.get_hash(seq) in self.graveyard
 
     def add_to_graveyard(self, seq: List[int]) -> None:
-        self.graveyard.add(self.get_hash(seq))
+        self.graveyard[self.get_hash(seq)] = list(seq)
+
+    def stats(self) -> Dict[str, int]:
+        return {"size": len(self.oracle_cache), "hits": self.hits,
+                "misses": self.misses, "graveyard": len(self.graveyard)}
+
+
+class NoveltyArchive:
+    def __init__(self, bins: int = 100,
+                 protection_generations: int = 10):
+        self.bins = bins
+        self.protection_generations = protection_generations
+        self.archive: Dict[int, Dict] = {}
+
+    def _bin(self, seq: List[int]) -> int:
+        counts = tuple(seq.count(i) for i in range(16))
+        return hash(counts + (len(seq),)) % self.bins
+
+    def add(self, seq: List[int], fitness: float, generation: int) -> None:
+        seq = [int(x) for x in seq if int(x) != Op.PAD]
+        if not seq:
+            return
+        key = self._bin(seq)
+        expires = generation + self.protection_generations
+        entry = self.archive.get(key)
+        if entry is None or fitness > entry['fitness']:
+            self.archive[key] = {
+                'seq': seq, 'fitness': float(fitness),
+                'generation': int(generation), 'expires': int(expires),
+            }
+
+    def is_protected(self, seq: List[int], generation: int) -> bool:
+        seq = [int(x) for x in seq if int(x) != Op.PAD]
+        entry = self.archive.get(self._bin(seq))
+        return (entry is not None and entry['seq'] == seq
+                and entry['expires'] >= generation)
+
+    def get_protected(self, generation: int) -> List[List[int]]:
+        return [e['seq'] for e in self.archive.values()
+                if e['expires'] >= generation]
+
+    def prune(self, generation: int) -> None:
+        self.archive = {k: v for k, v in self.archive.items()
+                        if v['expires'] >= generation}
+
+    def __len__(self) -> int:
+        return len(self.archive)
+
+
+def _rpn_depths(seq: List[int]) -> List[int]:
+    depth = 0
+    out: List[int] = []
+    for tok in seq:
+        tok = int(tok)
+        if tok == Op.PAD:
+            continue
+        if 1 <= tok <= 6:
+            depth += 1
+        elif 7 <= tok <= 10:
+            depth -= 1
+        elif 11 <= tok <= 15:
+            pass
+        else:
+            raise ValueError(f"bad RPN token {tok}")
+        if depth < 0:
+            raise ValueError("RPN stack underflow")
+        out.append(depth)
+    return out
+
+
+def _subtree_spans(seq: List[int]) -> List[Tuple[int, int]]:
+    depths = [0] + _rpn_depths(seq)
+    spans: List[Tuple[int, int]] = []
+    for start in range(len(seq)):
+        base = depths[start]
+        for end in range(start + 1, len(seq) + 1):
+            if depths[end] != base + 1:
+                continue
+            if all(d >= base + 1 for d in depths[start + 1:end + 1]):
+                spans.append((start, end))
+    return spans
+
+
+def crossover_rpn(a: List[int], b: List[int], rng=None,
+                  max_len: Optional[int] = None) -> List[int]:
+    rng = rng or random
+    a, b = list(a), list(b)
+    if not a or not b:
+        return a
+    spans_a, spans_b = _subtree_spans(a), _subtree_spans(b)
+    if not spans_a or not spans_b:
+        return a
+    for _ in range(10):
+        sa = rng.choice(spans_a)
+        sb = rng.choice(spans_b)
+        child = list(a[:sa[0]]) + list(b[sb[0]:sb[1]]) + list(a[sa[1]:])
+        try:
+            depths = _rpn_depths(child)
+        except ValueError:
+            continue
+        if depths and depths[-1] == 1 and (max_len is None
+                                           or len(child) <= max_len):
+            return child
+    return a
+
+
+def tournament_replace(hybrid: Dict, elites: Dict[tuple, Dict],
+                       cfg: OmegaConfig, rng) -> bool:
+    key = tuple(hybrid['seq'])
+    if not elites:
+        elites[key] = hybrid
+        return True
+    if key in elites:
+        if hybrid['fitness'] > elites[key]['fitness']:
+            elites[key] = hybrid
+            return True
+        return False
+    keys = list(elites.keys())
+    sample = rng.sample(keys, min(cfg.tournament_size, len(keys)))
+    weakest = min(sample, key=lambda k: elites[k]['fitness'])
+    if hybrid['fitness'] > elites[weakest]['fitness']:
+        del elites[weakest]
+        elites[key] = hybrid
+        return True
+    return False
+
+
+class CurriculumScheduler:
+    def __init__(self, cfg: OmegaConfig):
+        self.cfg = cfg
+
+    def update(self, generation: int, best_r2: float = 0.0) -> Dict:
+        progress = generation / max(1, self.cfg.generations)
+        if progress < 1.0 / 6.0:
+            phase = 0
+            allowed = {1, 2, 3, 4, 5, 6, 7, 8, 9, 14, 15}
+            max_len = max(8, self.cfg.max_seq_len // 2)
+            noise = self.cfg.shadow_noise_std * 0.5
+        elif progress < 1.0 / 3.0:
+            phase = 1
+            allowed = set(range(1, 13)) | {14, 15}
+            max_len = max(12, (3 * self.cfg.max_seq_len) // 4)
+            noise = self.cfg.shadow_noise_std * 0.75
+        else:
+            phase = 2
+            allowed = set(range(1, 16))
+            max_len = self.cfg.max_seq_len
+            noise = self.cfg.shadow_noise_std
+        return {'phase': phase, 'allowed_ops': allowed,
+                'max_seq_len': max_len, 'shadow_noise_std': noise}
+
+
+class Grimoire:
+    VERSION = 1
+
+    @staticmethod
+    def save(path: str, engine: "OmegaIndustrial",
+             extra: Optional[Dict] = None) -> None:
+        state = {
+            'version': Grimoire.VERSION,
+            'config': asdict(engine.cfg),
+            'generation': engine.generation,
+            'current_layer': engine.current_layer,
+            'current_target': _to_jsonable(engine.current_target),
+            'explorer': _to_jsonable(engine.explorer.state_dict()),
+            'lbfgs_calls': engine.alchemist.lbfgs_calls,
+            'graveyard': list(engine.registry.graveyard.values()),
+            'pareto': _to_jsonable(engine.pareto.front),
+            'discovered_layers': _to_jsonable(engine.discovered_layers),
+            'global_elites': _to_jsonable(
+                getattr(engine, '_last_global_elites', {})),
+            'elite_preds': _to_jsonable(
+                getattr(engine, '_last_elite_preds', [])),
+            'torch_rng': torch.get_rng_state().tolist(),
+            'random_rng': _to_jsonable(random.getstate()),
+            'lbfgs_calls_total': engine.alchemist.lbfgs_calls,
+        }
+        if extra:
+            state.update(extra)
+        Path(path).write_text(json.dumps(state, indent=2))
+
+    @staticmethod
+    def load(path: str) -> Dict:
+        return json.loads(Path(path).read_text())
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -472,6 +733,25 @@ class OmegaIndustrial:
         self.registry = StructureRegistry()
         self.pareto    = ParetoFront()
         self.discovered_layers: List[Dict] = []
+        self.generation = 0
+        self.current_layer = 0
+        self.current_target = None
+        self.lbfgs_calls = 0
+        self.rng = random.Random(cfg.seed)
+        self.novelty_archive = (
+            NoveltyArchive(cfg.novelty_bins, cfg.protection_generations)
+            if cfg.novelty_enabled else None)
+        self.curriculum = (CurriculumScheduler(cfg)
+                           if cfg.curriculum_enabled else None)
+        self.schedule = {
+            'phase': 2,
+            'allowed_ops': set(range(1, cfg.action_dim)),
+            'max_seq_len': cfg.max_seq_len,
+            'shadow_noise_std': cfg.shadow_noise_std,
+        }
+        self._last_global_elites: Dict[tuple, Dict] = {}
+        self._last_elite_preds: List[torch.Tensor] = []
+        self._resumed = False
 
     def check_orthogonality(
         self,
@@ -507,22 +787,27 @@ class OmegaIndustrial:
 
     def _valid_action_mask(self, stack_depth: int) -> torch.Tensor:
         n_vars = self.inputs.shape[1] if self.inputs.ndim > 1 else 1
-        mask = torch.zeros(self.cfg.action_dim, dtype=torch.float64, device=self.device)
-
+        allowed = self.schedule['allowed_ops']
+        mask = torch.zeros(self.cfg.action_dim, dtype=torch.float64,
+                           device=self.device)
         for tok in range(1, min(5, n_vars) + 1):
-            mask[tok] = 1.0
-
-        mask[Op.CONST] = 1.0
-        if stack_depth >= 1:
-            for tok in range(11, 16):   # SIN, COS, EXP, SQ, CUBE — all unary
+            if tok in allowed:
                 mask[tok] = 1.0
+        if Op.CONST in allowed:
+            mask[Op.CONST] = 1.0
+        if stack_depth >= 1:
+            for tok in range(11, 16):
+                if tok in allowed:
+                    mask[tok] = 1.0
         if stack_depth >= 2:
             for tok in range(7, 11):
-                mask[tok] = 1.0
+                if tok in allowed:
+                    mask[tok] = 1.0
         return mask
 
     def _shadow_mutate(self) -> None:
-        self.explorer.mutate(noise_std=self.cfg.shadow_noise_std)
+        self.explorer.mutate(
+            noise_std=self.schedule['shadow_noise_std'])
 
     def _ppo_update(self, elite_batch: List[Tuple[List[int], float]]) -> None:
         if not elite_batch:
@@ -554,17 +839,39 @@ class OmegaIndustrial:
             torch.nn.utils.clip_grad_norm_(self.explorer.parameters(), 1.0)
             self.opt.step()
 
+    def _evaluate_structure(self, seq, target, warm_start=None,
+                            precise: bool = True) -> Dict:
+        seq = [int(x) for x in seq if int(x) != Op.PAD]
+        num_c = seq.count(Op.CONST)
+        if num_c == 0:
+            c = torch.tensor([], dtype=torch.float64, device=self.device)
+        elif warm_start is not None and len(warm_start) >= num_c:
+            c = warm_start[:num_c].clone().detach()
+        else:
+            c = torch.ones(num_c, dtype=torch.float64, device=self.device)
+        if precise:
+            c, r2, pred = self.alchemist.optimize(
+                seq, self.inputs, target, self.ones, warm_start=c)
+        else:
+            pred = IronDome.execute(seq, self.inputs, c, self.ones)
+            r2 = self.alchemist._r2(pred, target)
+        fitness = r2 - len(seq) * self.cfg.parsimony_penalty
+        return {'seq': list(seq), 'constants': c, 'r2': r2,
+                'fitness': fitness, 'pred': pred}
+
     def _mcts_simulate(
         self,
         root:           MCTSNode,
         current_target: torch.Tensor,
-        elite_preds:    List[torch.Tensor]
+        elite_preds:    List[torch.Tensor],
+        generation:     int = 0,
+        precise:        bool = True
     ) -> Optional[Dict]:
         node = root
-        while node.children and not node.is_terminal(self.cfg.max_seq_len):
+        while node.children and not node.is_terminal(self.schedule['max_seq_len']):
             node = node.best_child(self.cfg.c_puct)
 
-        if not node.is_terminal(self.cfg.max_seq_len) and node.visits > 0:
+        if not node.is_terminal(self.schedule['max_seq_len']) and node.visits > 0:
             with torch.no_grad():
                 seq_t  = torch.tensor(
                     [0] + node.state, dtype=torch.long, device=self.device
@@ -592,7 +899,7 @@ class OmegaIndustrial:
         batch_size = self.cfg.rollout_batch
 
         # FIX: The off-by-one bounds. +1 added so PyTorch matrix can hold the `[0]` pad sequence prefix natively.
-        seq_len_limit = self.cfg.max_seq_len + 1
+        seq_len_limit = self.schedule['max_seq_len'] + 1
         vocab_size = self.cfg.action_dim
 
         # Initialize the entire batch directly on the GPU (No Python Lists)
@@ -687,6 +994,9 @@ class OmegaIndustrial:
         # against trivially-short single-variable sequences.
         best_clean = None
         best_score = -float('inf')
+        best_r2 = -1.0
+        best_pred = None
+        best_c = None
         with torch.no_grad():
             t_var = torch.var(current_target).item() + 1e-9
             for candidate in valid_rollouts:
@@ -701,15 +1011,25 @@ class OmegaIndustrial:
                 mse_q  = torch.mean((pred_q - current_target) ** 2).item()
                 r2_q   = max(-1.0, 1.0 - mse_q / t_var)
                 score  = r2_q - len(candidate) * self.cfg.parsimony_penalty
+                if self.novelty_archive is not None:
+                    self.novelty_archive.add(candidate, score, generation)
                 if score > best_score:
-                    best_score = score
-                    best_clean = candidate
+                    best_score, best_clean, best_r2 = score, candidate, r2_q
+                    best_pred, best_c = pred_q, qc
 
         clean = best_clean
 
         if not clean:
             node.backpropagate(0.0)
             return None
+
+        if not precise:
+            node.constants = (best_c.clone()
+                              if isinstance(best_c, torch.Tensor) else None)
+            node.backpropagate(max(0.0, best_r2))
+            return {'seq': list(clean), 'constants': best_c,
+                    'fitness': best_score, 'r2': best_r2,
+                    'pred': best_pred, 'precise': False}
 
         cached = self.registry.check_cache(clean)
         if cached:
@@ -741,16 +1061,73 @@ class OmegaIndustrial:
                 sibling.is_informant = True
 
         if not self.check_orthogonality(pred, elite_preds):
-            self.registry.add_to_graveyard(clean)
-            node.backpropagate(0.0)
-            return None
+            protected = (self.novelty_archive is not None and
+                         self.novelty_archive.is_protected(clean, generation))
+            if not protected:
+                self.registry.add_to_graveyard(clean)
+                node.backpropagate(0.0)
+                return None
 
         fitness = r2 - len(clean) * self.cfg.parsimony_penalty
         node.backpropagate(max(0.0, r2))
         return {'seq': clean, 'constants': c, 'fitness': fitness, 'r2': r2, 'pred': pred}
 
+    def save_checkpoint(self, path: Optional[str] = None) -> None:
+        Grimoire.save(path or self.cfg.checkpoint_path, self)
+
+    def load_checkpoint(self, path: Optional[str] = None) -> None:
+        state = Grimoire.load(path or self.cfg.checkpoint_path)
+        if state.get('version') != Grimoire.VERSION:
+            raise ValueError("unsupported Grimoire version")
+        self.explorer.load_state_dict({
+            k: _to_tensor(v, self.device)
+            for k, v in state['explorer'].items()})
+        self.registry.graveyard = {
+            hash(tuple(seq)): list(seq)
+            for seq in state.get('graveyard', [])}
+        self.pareto.front = [{
+            'seq': list(e['seq']),
+            'constants': _to_tensor(e['constants'], self.device)
+                         if e.get('constants') else torch.tensor(
+                             [], dtype=torch.float64, device=self.device),
+            'r2': e['r2'], 'length': e['length'],
+            'causality': e.get('causality', 1.0),
+        } for e in state.get('pareto', [])]
+        self.discovered_layers = [{
+            'struct': list(e['struct']),
+            'constants': _to_tensor(e['constants'], self.device)
+                         if e.get('constants') else torch.tensor(
+                             [], dtype=torch.float64, device=self.device),
+            'fitness': e['fitness'], 'r2': e['r2'],
+        } for e in state.get('discovered_layers', [])]
+        self.generation = int(state.get('generation', 0))
+        self.current_layer = int(state.get('current_layer', 0))
+        target = state.get('current_target')
+        self.current_target = (_to_tensor(target, self.device)
+                               if target is not None else None)
+        self._last_global_elites = {
+            tuple(e['seq']): {
+                'seq': list(e['seq']),
+                'constants': _to_tensor(e['constants'], self.device)
+                             if e.get('constants') else torch.tensor(
+                                 [], dtype=torch.float64, device=self.device),
+                'r2': e['r2'], 'fitness': e['fitness'],
+                'pred': _to_tensor(e['pred'], self.device)
+                        if e.get('pred') is not None else None,
+            } for e in state.get('global_elites', {}).values()}
+        self._last_elite_preds = [
+            _to_tensor(p, self.device) for p in state.get('elite_preds', [])]
+        self.alchemist.lbfgs_calls = int(state.get('lbfgs_calls', 0))
+        self.rng.setstate(_tupleify(state['random_rng']))
+        torch.set_rng_state(torch.tensor(
+            state['torch_rng'], dtype=torch.uint8))
+        self._resumed = True
+
     def run_layer_search(
-        self, current_target: torch.Tensor, layer_idx: int
+        self, current_target: torch.Tensor, layer_idx: int,
+        start_gen: int = 1,
+        resume_elites: Optional[Dict] = None,
+        resume_elite_preds: Optional[List] = None
     ) -> Optional[Dict]:
         logger.info(
             f"\n{'='*60}\n"
@@ -758,7 +1135,7 @@ class OmegaIndustrial:
             f"{self.cfg.generations} gens × {self.cfg.mcts_simulations} sims\n"
             f"{'='*60}"
         )
-        elite_preds: List[torch.Tensor] = []
+        elite_preds: List[torch.Tensor] = list(resume_elite_preds or [])
         best_layer:  Optional[Dict]     = None
         stagnation:  int = 0
 
@@ -766,20 +1143,72 @@ class OmegaIndustrial:
         if self.discovered_layers:
             root.constants = self.discovered_layers[-1]['constants'].clone()
 
-        global_elites: Dict[tuple, Dict] = {}
+        global_elites: Dict[tuple, Dict] = dict(resume_elites or {})
 
-        for gen in range(1, self.cfg.generations + 1):
+        for gen in range(start_gen, self.cfg.generations + 1):
+            if self.curriculum is not None:
+                self.schedule = self.curriculum.update(
+                    gen, best_layer['r2'] if best_layer else 0.0)
             if stagnation >= self.cfg.shadow_patience:
                 self._shadow_mutate()
                 stagnation = 0
                 logger.info(f"[SHADOW] Neuro-mutation injected | Gen {gen} Layer {layer_idx}")
 
-            for _ in range(self.cfg.mcts_simulations):
-                result = self._mcts_simulate(root, current_target, elite_preds)
-                if result:
-                    seq_tuple = tuple(result['seq'])
-                    if seq_tuple not in global_elites or result['fitness'] > global_elites[seq_tuple]['fitness']:
-                        global_elites[seq_tuple] = result
+            if self.novelty_archive is not None:
+                self.novelty_archive.prune(gen)
+
+            if self.cfg.two_stage:
+                coarse = []
+                for _ in range(self.cfg.mcts_simulations):
+                    r = self._mcts_simulate(
+                        root, current_target, elite_preds,
+                        generation=gen, precise=False)
+                    if r:
+                        coarse.append(r)
+                by_seq = {}
+                for r in coarse:
+                    k = tuple(r['seq'])
+                    if k not in by_seq or r['fitness'] > by_seq[k]['fitness']:
+                        by_seq[k] = r
+                survivors = [r for r in by_seq.values()
+                             if r['fitness'] >= self.cfg.coarse_threshold]
+                survivors.sort(key=lambda r: r['fitness'], reverse=True)
+                survivors = survivors[:self.cfg.coarse_top_k]
+                for cand in survivors[:self.cfg.precise_top_k]:
+                    cached = self.registry.check_cache(cand['seq'])
+                    if cached is not None:
+                        res = {
+                            'seq': list(cand['seq']),
+                            'constants': cached['constants'].clone(),
+                            'r2': cached['r2'],
+                            'fitness': cached['r2'] - len(cand['seq']) *
+                                       self.cfg.parsimony_penalty,
+                            'pred': cached['pred'].clone(),
+                        }
+                    else:
+                        res = self._evaluate_structure(
+                            cand['seq'], current_target,
+                            warm_start=cand['constants'], precise=True)
+                        if res['r2'] > 0.0:
+                            self.registry.add_to_cache(cand['seq'], {
+                                'constants': res['constants'].clone(),
+                                'r2': res['r2'],
+                                'pred': res['pred'].clone()})
+                    k = tuple(res['seq'])
+                    if (k not in global_elites or
+                            res['fitness'] > global_elites[k]['fitness']):
+                        global_elites[k] = res
+            else:
+                for _ in range(self.cfg.mcts_simulations):
+                    result = self._mcts_simulate(
+                        root, current_target, elite_preds,
+                        generation=gen, precise=True)
+                    if result:
+                        seq_tuple = tuple(result['seq'])
+                        if (seq_tuple not in global_elites or
+                                result['fitness'] >
+                                global_elites[seq_tuple]['fitness']):
+                            global_elites[seq_tuple] = result
 
             if not global_elites:
                 stagnation += 1
@@ -792,6 +1221,11 @@ class OmegaIndustrial:
             sorted_elites = sorted(global_elites.values(), key=lambda x: x['fitness'], reverse=True)
             global_elites = {tuple(sim['seq']): sim for sim in sorted_elites[:50]}
             best_sim = sorted_elites[0]
+
+            if self.novelty_archive is not None:
+                for sim in sorted_elites[:10]:
+                    self.novelty_archive.add(
+                        sim['seq'], sim['fitness'], gen)
 
             eq_str = translate_to_sympy(best_sim['seq'], best_sim['constants'])
             logger.info(
@@ -812,7 +1246,11 @@ class OmegaIndustrial:
                         best_sim['seq'], best_sim['constants'], base_r2, causality
                     )
                 else:
-                    self.graveyard.add(tuple(best_sim['seq']))
+                    protected = (self.novelty_archive is not None and
+                                 self.novelty_archive.is_protected(
+                                     best_sim['seq'], gen))
+                    if not protected:
+                        self.registry.add_to_graveyard(best_sim['seq'])
 
             if best_layer is None or final_reward > best_layer['fitness']:
                 best_layer = {
@@ -835,6 +1273,42 @@ class OmegaIndustrial:
 
             self._ppo_update([(s['seq'], s['fitness']) for s in sorted_elites[:10]])
 
+            if self.cfg.crossover_enabled:
+                pool = [e['seq'] for e in sorted_elites[:10]]
+                if self.novelty_archive is not None:
+                    pool += self.novelty_archive.get_protected(gen)
+                pool = [p for p in pool if p]
+                offspring = max(1, int(self.cfg.crossover_rate * len(pool)))
+                for _ in range(offspring):
+                    if len(pool) < 2:
+                        break
+                    a, b = self.rng.sample(pool, 2)
+                    child = crossover_rpn(
+                        a, b, self.rng, max_len=self.cfg.max_seq_len)
+                    if not child or self.registry.is_graveyard(child):
+                        continue
+                    res = self._evaluate_structure(
+                        child, current_target, precise=True)
+                    if res['r2'] > 0.0:
+                        self.registry.add_to_cache(child, {
+                            'constants': res['constants'].clone(),
+                            'r2': res['r2'],
+                            'pred': res['pred'].clone()})
+                    tournament_replace(
+                        res, global_elites, self.cfg, self.rng)
+                sorted_elites = sorted(
+                    global_elites.values(),
+                    key=lambda x: x['fitness'], reverse=True)
+
+            self.generation = gen
+            self.current_layer = layer_idx
+            self.current_target = current_target
+            self._last_global_elites = global_elites
+            self._last_elite_preds = list(elite_preds)
+            if (self.cfg.checkpoint_enabled and
+                    gen % self.cfg.checkpoint_every == 0):
+                self.save_checkpoint()
+
         if best_layer:
             eq_str = translate_to_sympy(best_layer['struct'], best_layer['constants'])
             logger.info(
@@ -846,12 +1320,30 @@ class OmegaIndustrial:
 
         return best_layer
 
-    def run_protocol_zero(self, max_layers: int = 4) -> None:
+    def run_protocol_zero(self, max_layers: int = 4, resume: bool = False) -> None:
         logger.info("Protocol Zero: Onion Peeling initiated...")
         current_target = self.original_target.clone()
+        start_layer = 1
+        start_gen = 1
+        resume_elites = None
+        resume_elite_preds = None
+        if resume:
+            start_layer = max(1, self.current_layer)
+            start_gen = self.generation + 1
+            if self.current_target is not None:
+                current_target = self.current_target
+            resume_elites = self._last_global_elites
+            resume_elite_preds = self._last_elite_preds
 
         for i in range(1, max_layers + 1):
-            layer = self.run_layer_search(current_target, i)
+            if i < start_layer:
+                continue
+            layer = self.run_layer_search(
+                current_target, i,
+                start_gen=start_gen if i == start_layer else 1,
+                resume_elites=resume_elites if i == start_layer else None,
+                resume_elite_preds=(resume_elite_preds
+                                    if i == start_layer else None))
             if layer is None or layer['r2'] < 0.001:
                 logger.info("Signal-to-noise too low — peeling complete.")
                 break
@@ -909,9 +1401,25 @@ class OmegaIndustrial:
 
         return final_r2, refined
 
-    def run(self, max_layers: int = 4) -> Optional[Dict]:
+    def final_r2(self) -> float:
+        if not self.discovered_layers:
+            return 0.0
+        structures = [layer['struct'] for layer in self.discovered_layers]
+        parts = [layer['constants'].detach().to(self.device).double()
+                 for layer in self.discovered_layers
+                 if len(layer['constants']) > 0]
+        constants = (torch.cat(parts) if parts else
+                     torch.tensor([], dtype=torch.float64, device=self.device))
+        pred = IronDome.execute_multi_layer(
+            structures, self.inputs, constants, self.ones
+        )
+        return self.alchemist._r2(pred, self.original_target)
+
+    def run(self, max_layers: int = 4, resume: bool = False) -> Optional[Dict]:
         logger.info("OMEGA Sovereign Discovery Engine igniting...")
-        self.run_protocol_zero(max_layers=max_layers)
+        if resume and Path(self.cfg.checkpoint_path).exists():
+            self.load_checkpoint()
+        self.run_protocol_zero(max_layers=max_layers, resume=resume)
 
         if len(self.discovered_layers) > 1:
             self.global_refinement()
@@ -920,7 +1428,7 @@ class OmegaIndustrial:
         logger.info(
             f"Discovery complete. "
             f"Pareto archive: {len(self.pareto.front)} laws. "
-            f"Graveyard: {len(self.graveyard)} spurious equations banished."
+            f"Graveyard: {len(self.registry.graveyard)} spurious equations banished."
         )
         return best if best else (
             self.discovered_layers[0] if self.discovered_layers else None
@@ -972,95 +1480,79 @@ def translate_to_sympy(
 # 10. ENTRY POINT: CHALLENGE 1 - THE DUFFING OSCILLATOR + GRAPHING
 # ─────────────────────────────────────────────────────────────────────────────
 
-if __name__ == "__main__":
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    logger.info(f"OMEGA | Device: {device}")
-
-    logger.info("\n" + "="*60)
-    logger.info("  INITIATING CHALLENGE 1: THE DUFFING OSCILLATOR")
-    logger.info("  Target: y = -0.2*w1 - 1.0*th1 - 0.5*th1^3 + 2.5*cos(th2)")
-    logger.info("="*60 + "\n")
-
-    torch.manual_seed(42)
+def run_duffing(seed: int = 42, generations: int = 50, max_layers: int = 4,
+                device=None, **cfg_overrides):
+    seed_everything(seed)
+    device = device or torch.device(
+        "cuda" if torch.cuda.is_available() else "cpu")
     n = 500
-
-    # Orthogonal datasets to prevent collinearity collapse
-    w1  = (torch.rand(n, dtype=torch.float64) * 4) - 2
+    w1 = (torch.rand(n, dtype=torch.float64) * 4) - 2
     th1 = (torch.rand(n, dtype=torch.float64) * 6) - 3
     th2 = (torch.rand(n, dtype=torch.float64) * 6) - 3
-
-    # The True Physical Law
     y = -0.2 * w1 - 1.0 * th1 - 0.5 * (th1 ** 3) + 2.5 * torch.cos(th2)
-
-    # Inject real-world measurement noise
     y = y + 0.05 * torch.randn(n, dtype=torch.float64)
-
     inputs = torch.stack([w1, th1, th2], dim=1).to(device)
     target = y.to(device)
-
-    # ── THE CONFIGURATION ──
-    cfg = OmegaConfig()
+    cfg = OmegaConfig(generations=generations, **cfg_overrides)
     engine = OmegaIndustrial(inputs, target, cfg, device)
+    result = engine.run(max_layers=max_layers)
+    return engine.final_r2(), result, engine
 
-    # Max layers = 4 (for 4 terms in the Duffing equation)
-    result = engine.run(max_layers=4)
+
+if __name__ == "__main__":
+    final_r2, result, engine = run_duffing()
 
     logger.info("\n" + "="*60)
-    if result is not None:
-        struct    = result.get('struct') or result.get('seq', [])
-        constants = result.get('constants', torch.tensor([]))
-
-        # Pull final harmonized constants from Global Refinement across all layers
+    logger.info(f"  DUFFING FINAL R2: {final_r2:.5f}")
+    if result is not None and engine.discovered_layers:
         final_structures = [layer['struct'] for layer in engine.discovered_layers]
-        final_global_c   = torch.cat([layer['constants'] for layer in engine.discovered_layers])
+        final_global_c = torch.cat(
+            [layer['constants'] for layer in engine.discovered_layers])
 
-        # Translate the aggregated equation parts for logging
         eq_parts = []
         c_offset = 0
         for st in final_structures:
             num_c = st.count(Op.CONST)
-            c_subset = final_global_c[c_offset : c_offset + num_c]
-            eq_parts.append(translate_to_sympy(st, c_subset, var_names=['w1', 'th1', 'th2']))
+            c_subset = final_global_c[c_offset: c_offset + num_c]
+            eq_parts.append(
+                translate_to_sympy(st, c_subset, var_names=['w1', 'th1', 'th2']))
             c_offset += num_c
 
         full_discovered_eq = " + ".join(eq_parts)
 
-        logger.info(f"  TARGET LAW       : -0.2*w1 - 1.0*th1 - 0.5*th1**3 + 2.5*cos(th2)")
+        logger.info("  TARGET LAW       : -0.2*w1 - 1.0*th1 - 0.5*th1**3 + 2.5*cos(th2)")
         logger.info(f"  DISCOVERED LAW   : {full_discovered_eq}")
         logger.info(f"  Pareto archive   : {len(engine.pareto.front)} laws")
         logger.info(f"  Graveyard        : {len(engine.registry.graveyard)} spurious banished")
 
-        # ── MATPLOTLIB: EXPECTED VS PREDICTED GRAPH ──
         logger.info("  Generating Expected vs. Predicted Visualization...")
 
         with torch.no_grad():
             final_pred = IronDome.execute_multi_layer(
-                final_structures, inputs, final_global_c, engine.ones
+                final_structures, engine.inputs, final_global_c, engine.ones
             ).cpu().numpy().flatten()
 
-        expected_values = target.cpu().numpy().flatten()
+        expected_values = engine.original_target.cpu().numpy().flatten()
 
         plt.figure(figsize=(10, 6))
-        plt.scatter(expected_values, final_pred, alpha=0.6, color='cyan', edgecolor='darkblue', label='Discovered Data Points')
+        plt.scatter(expected_values, final_pred, alpha=0.6, color='cyan',
+                    edgecolor='darkblue', label='Discovered Data Points')
 
-        # Plot the Perfect Fit Line (y=x)
         min_val = min(expected_values.min(), final_pred.min())
         max_val = max(expected_values.max(), final_pred.max())
-        plt.plot([min_val, max_val], [min_val, max_val], 'r--', lw=2, label='Perfect Fit (y=x)')
+        plt.plot([min_val, max_val], [min_val, max_val], 'r--', lw=2,
+                 label='Perfect Fit (y=x)')
 
-        plt.title('OMEGA Discovery Engine: Target vs Predicted (Duffing Oscillator)', fontsize=14, pad=15)
+        plt.title('OMEGA Discovery Engine: Target vs Predicted (Duffing Oscillator)',
+                  fontsize=14, pad=15)
         plt.xlabel('True Expected Values (Target)', fontsize=12)
         plt.ylabel('OMEGA Predicted Values', fontsize=12)
         plt.legend(loc='upper left')
         plt.grid(True, linestyle='--', alpha=0.6)
         plt.tight_layout()
 
-        # Save output
         plt.savefig('omega_expected_vs_predicted.png', dpi=300)
         logger.info("  [PLOT SAVED] Graph successfully written to 'omega_expected_vs_predicted.png'.")
-
-        # Display if in interactive environment
-        plt.show()
 
     else:
         logger.info("  No law discovered. The chaos won this round.")

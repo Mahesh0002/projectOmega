@@ -1,9 +1,16 @@
 # Project OMEGA — Status, Intent vs Reality, Goals, Roadmap
 
 Repo: github.com/Mahesh0002/projectOmega
-Snapshot: HEAD `1ea0850` (2026-11-05). Every "current" statement below was checked
-against the code in that snapshot, not against README or presentation claims.
-Items I could not verify are marked **(unverified)**.
+
+> **Current validation state (2026-12-07):** this analysis was written against
+> `1ea0850`. Repository HEAD is now `56847fc` ("Update benchmarks and source
+> files"), a refactor of `benchmark_runner.py` and every file in `benchmarks/`
+> that has not been executed or unit-tested yet. Nothing below has been
+> re-checked against that commit.
+
+Snapshot for the analysis below: HEAD `1ea0850` (2026-11-05). Every "current"
+statement was checked against the code in that snapshot, not against README or
+presentation claims. Items that could not be verified are marked **(unverified)**.
 
 ---
 

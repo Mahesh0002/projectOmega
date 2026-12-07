@@ -4,6 +4,12 @@ A neuro-symbolic system that searches for closed-form mathematical equations des
 
 The goal: given raw time-series data from a physical system (like a driven oscillator), recover the actual governing equation rather than a black-box approximation of it.
 
+> **Validation status (2026-12-07):** the benchmark refactor in `56847fc`
+> has not been run yet. No seed sweep, unit run, or benchmark has executed
+> against that commit, and the results described below predate it. Treat
+> `main` as work in progress until `benchmark_runner.py` completes a full
+> sweep and the numbers are checked in.
+
 **Status:** active research prototype. Core search loop runs end-to-end on the Duffing oscillator benchmark. Several components below are described at the level they're implemented — some are full systems, some are working first passes, and that's flagged explicitly rather than left for you to find out later.
 
 ---
@@ -43,7 +49,7 @@ None of these make the underlying idea invalid — sensitivity filtering, advant
 | **Singularity case** (`1/(t−2.5)`) | Defined in benchmarks, not yet systematically evaluated |
 | **N-body / inverse-square law** | Defined in benchmarks, not yet systematically evaluated |
 
-Quantitative R² and convergence-generation numbers across repeated runs are the immediate next thing to add here — right now the Duffing result is demonstrated but not yet reported as a table of numbers across seeds, which is what's needed before treating it as validated rather than "runs successfully once."
+`benchmark_runner.py` runs every benchmark across seeds and writes `results.csv` (benchmark, seed, generations, wall time, final R², exact-structure match). It has not been run against the current commit, so there is no R² table here yet: the Duffing result remains a demonstration, not a validated measurement.
 
 ---
 
@@ -52,7 +58,7 @@ Quantitative R² and convergence-generation numbers across repeated runs are the
 This repo's commit history currently understates the amount of iteration behind it — a chunk of active development happened in Colab and hasn't been synced here yet. That's being corrected.
 
 Beyond that, the remaining open items are: 
-* Reporting R² and convergence-generation numbers across multiple seeds rather than a single run.
+* Running the existing `benchmark_runner.py` seed sweep against the current commit and publishing its R²/convergence table.
 * Evaluating the singularity and N-body benchmarks that are already defined in `benchmarks/` but not yet run systematically.
 * Replacing the bare `except Exception` blocks in `IronDome.execute` and `TheAlchemist.optimize` with narrower exception handling so genuine bugs surface instead of silently scoring as a failed equation.
 * Deciding whether the PPO-style update is worth extending into actual clipped PPO, or whether the simpler update is intentionally sufficient here — right now it's the latter by default, not by decision.
